@@ -1,0 +1,8 @@
+build/
+*.elf
+*.bin
+*.hex
+*.map
+*.bak
+*.code-workspace
+.vscode/
