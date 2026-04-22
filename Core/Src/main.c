@@ -1,9 +1,40 @@
 #include "stm32f3xx.h"
 #include <stdint.h>
 
-/* ===================== Global time ===================== */
+/*
+ * STM32F303RE bare-metal ADXL345 SPI + UART test with timeouts
+ *
+ * ADXL345 wiring (SPI mode):
+ *   PA4  -> CS
+ *   PA5  -> SCL  (SPI1_SCK, AF5)
+ *   PA6  <- SDO  (SPI1_MISO, AF5)
+ *   PA7  -> SDA  (SPI1_MOSI, AF5)
+ *   3.3V -> VCC
+ *   GND  -> GND
+ *
+ * UART2:
+ *   PA2 -> TX (AF7)
+ *   PA3 -> RX (AF7)
+ *   115200 baud
+ *
+ * Debug LED:
+ *   PC8 as GPIO output (external LED if wired)
+ *
+ * Behavior:
+ *   - Prints boot banner
+ *   - Reads ADXL345 DEVID with timeout-protected SPI
+ *   - Prints explicit timeout diagnostics
+ *   - If DEVID is 0xE5, initializes sensor and prints X/Y/Z
+ */
 
 static volatile uint32_t g_ms_ticks = 0;
+
+static volatile uint8_t  g_devid = 0x00;
+static volatile int16_t  g_x = 0;
+static volatile int16_t  g_y = 0;
+static volatile int16_t  g_z = 0;
+
+/* ----------------------------- Time base ----------------------------- */
 
 void SysTick_Handler(void)
 {
@@ -12,8 +43,8 @@ void SysTick_Handler(void)
 
 static void systick_init(void)
 {
-    SysTick->LOAD = 8000 - 1; // 1ms @ 8 MHz
-    SysTick->VAL  = 0;
+    SysTick->LOAD = 8000U - 1U; /* 1 ms @ 8 MHz */
+    SysTick->VAL  = 0U;
     SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk |
                     SysTick_CTRL_TICKINT_Msk   |
                     SysTick_CTRL_ENABLE_Msk;
@@ -22,120 +53,440 @@ static void systick_init(void)
 static void delay_ms(uint32_t ms)
 {
     uint32_t start = g_ms_ticks;
-    while ((g_ms_ticks - start) < ms);
+    while ((g_ms_ticks - start) < ms)
+    {
+        /* wait */
+    }
 }
 
-/* ===================== LED ===================== */
+/* ----------------------------- LED ----------------------------- */
 
 static void led_init(void)
 {
-    RCC->AHBENR |= RCC_AHBENR_GPIOAEN;
+    RCC->AHBENR |= RCC_AHBENR_GPIOCEN;
 
-    GPIOA->MODER &= ~(3U << (5 * 2));
-    GPIOA->MODER |=  (1U << (5 * 2));
+    GPIOC->MODER &= ~(3U << (8U * 2U));
+    GPIOC->MODER |=  (1U << (8U * 2U));
+    GPIOC->OTYPER &= ~(1U << 8U);
+    GPIOC->PUPDR  &= ~(3U << (8U * 2U));
+}
 
-    GPIOA->OTYPER &= ~(1U << 5);
-    GPIOA->PUPDR  &= ~(3U << (5 * 2));
+static void led_on(void)
+{
+    GPIOC->BSRR = (1U << 8U);
+}
+
+static void led_off(void)
+{
+    GPIOC->BSRR = (1U << (8U + 16U));
 }
 
 static void led_toggle(void)
 {
-    GPIOA->ODR ^= (1U << 5);
+    GPIOC->ODR ^= (1U << 8U);
 }
 
-/* ===================== GPIO CAN ===================== */
+/* ----------------------------- UART2 ----------------------------- */
 
-static void gpio_can_init(void)
+static void uart2_gpio_init(void)
 {
     RCC->AHBENR |= RCC_AHBENR_GPIOAEN;
 
-    /* PA11 RX / PA12 TX */
+    /* PA2 TX, PA3 RX -> AF7 */
+    GPIOA->MODER &= ~((3U << (2U * 2U)) | (3U << (3U * 2U)));
+    GPIOA->MODER |=  ((2U << (2U * 2U)) | (2U << (3U * 2U)));
 
-    GPIOA->MODER &= ~((3U << (11*2)) | (3U << (12*2)));
-    GPIOA->MODER |=  ((2U << (11*2)) | (2U << (12*2)));
+    GPIOA->AFR[0] &= ~((0xFU << (2U * 4U)) | (0xFU << (3U * 4U)));
+    GPIOA->AFR[0] |=  ((7U   << (2U * 4U)) | (7U   << (3U * 4U)));
 
-    GPIOA->AFR[1] &= ~((0xF << ((11-8)*4)) | (0xF << ((12-8)*4)));
-    GPIOA->AFR[1] |=  ((9U << ((11-8)*4)) | (9U << ((12-8)*4)));
-
-    GPIOA->OSPEEDR |= ((3U << (11*2)) | (3U << (12*2)));
+    GPIOA->OSPEEDR |= ((3U << (2U * 2U)) | (3U << (3U * 2U)));
 }
 
-/* ===================== CAN ===================== */
-
-static void can_filter_init(void)
+static void uart2_init(void)
 {
-    CAN->FMR |= CAN_FMR_FINIT;
+    RCC->APB1ENR |= RCC_APB1ENR_USART2EN;
 
-    CAN->FS1R |= CAN_FS1R_FSC0;
-    CAN->FM1R &= ~CAN_FM1R_FBM0;
-    CAN->FFA1R &= ~CAN_FFA1R_FFA0;
-
-    CAN->sFilterRegister[0].FR1 = 0;
-    CAN->sFilterRegister[0].FR2 = 0;
-
-    CAN->FA1R |= CAN_FA1R_FACT0;
-
-    CAN->FMR &= ~CAN_FMR_FINIT;
+    /* 8 MHz / 115200 ≈ 69.44 -> BRR = 69 */
+    USART2->BRR = 69U;
+    USART2->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
 }
 
-static void can_init(void)
+static void uart2_write_char(char c)
 {
-    RCC->APB1ENR |= RCC_APB1ENR_CANEN;
+    while ((USART2->ISR & USART_ISR_TXE) == 0U)
+    {
+        /* wait */
+    }
+    USART2->TDR = (uint8_t)c;
+}
 
-    CAN->MCR |= CAN_MCR_INRQ;
-    while (!(CAN->MSR & CAN_MSR_INAK));
+static void uart2_write_str(const char *s)
+{
+    while (*s != '\0')
+    {
+        uart2_write_char(*s++);
+    }
+}
+
+static void uart2_write_u32(uint32_t v)
+{
+    char buf[10];
+    int i = 0;
+
+    if (v == 0U)
+    {
+        uart2_write_char('0');
+        return;
+    }
+
+    while (v > 0U)
+    {
+        buf[i++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    }
+
+    while (i > 0)
+    {
+        uart2_write_char(buf[--i]);
+    }
+}
+
+static void uart2_write_i32(int32_t v)
+{
+    if (v < 0)
+    {
+        uart2_write_char('-');
+        uart2_write_u32((uint32_t)(-v));
+    }
+    else
+    {
+        uart2_write_u32((uint32_t)v);
+    }
+}
+
+static void uart2_write_hex8(uint8_t v)
+{
+    const char hex[] = "0123456789ABCDEF";
+    uart2_write_char(hex[(v >> 4) & 0x0F]);
+    uart2_write_char(hex[v & 0x0F]);
+}
+
+/* ----------------------------- SPI1 GPIO ----------------------------- */
+
+static void gpio_spi1_init(void)
+{
+    RCC->AHBENR |= RCC_AHBENR_GPIOAEN;
+
+    /* PA4 as GPIO output for CS */
+    GPIOA->MODER &= ~(3U << (4U * 2U));
+    GPIOA->MODER |=  (1U << (4U * 2U));
+    GPIOA->OTYPER &= ~(1U << 4U);
+    GPIOA->OSPEEDR |= (3U << (4U * 2U));
+    GPIOA->BSRR = (1U << 4U); /* CS idle high */
+
+    /* PA5/PA6/PA7 as AF5 for SPI1 */
+    GPIOA->MODER &= ~((3U << (5U * 2U)) |
+                      (3U << (6U * 2U)) |
+                      (3U << (7U * 2U)));
+    GPIOA->MODER |=  ((2U << (5U * 2U)) |
+                      (2U << (6U * 2U)) |
+                      (2U << (7U * 2U)));
+
+    GPIOA->AFR[0] &= ~((0xFU << (5U * 4U)) |
+                       (0xFU << (6U * 4U)) |
+                       (0xFU << (7U * 4U)));
+    GPIOA->AFR[0] |=  ((5U << (5U * 4U)) |
+                       (5U << (6U * 4U)) |
+                       (5U << (7U * 4U)));
+
+    GPIOA->OSPEEDR |= ((3U << (5U * 2U)) |
+                       (3U << (6U * 2U)) |
+                       (3U << (7U * 2U)));
+
+    GPIOA->PUPDR &= ~((3U << (5U * 2U)) |
+                      (3U << (6U * 2U)) |
+                      (3U << (7U * 2U)));
+}
+
+/* ----------------------------- SPI1 Core ----------------------------- */
+
+static void spi1_init(void)
+{
+    RCC->APB2ENR |= RCC_APB2ENR_SPI1EN;
+
+    SPI1->CR1 = 0U;
+    SPI1->CR2 = 0U;
 
     /*
-     * 500 kbit/s @ 8 MHz
-     * 16 tq → BRP=1, TS1=13, TS2=2
+     * F303 SPI:
+     * - master
+     * - software NSS
+     * - mode 3 for ADXL345
+     * - 8-bit data size
+     * - FRXTH set for 8-bit RXNE behavior
+     * - slow baud rate for bring-up
      */
-    CAN->BTR = (1 << 20) | (12 << 16) | (0 << 0);
+    SPI1->CR1 =
+        SPI_CR1_MSTR |
+        SPI_CR1_SSM  |
+        SPI_CR1_SSI  |
+        SPI_CR1_CPOL |
+        SPI_CR1_CPHA |
+        SPI_CR1_BR_1 |
+        SPI_CR1_BR_0;   /* fPCLK / 64 */
 
-    can_filter_init();
+    SPI1->CR2 =
+        SPI_CR2_FRXTH |
+        (7U << SPI_CR2_DS_Pos);   /* DS = 0b0111 => 8-bit */
 
-    CAN->MCR &= ~CAN_MCR_INRQ;
-    while (CAN->MSR & CAN_MSR_INAK);
+    SPI1->CR1 |= SPI_CR1_SPE;
 }
 
-static void can_send(uint16_t id, uint8_t *data, uint8_t len)
+static inline void adxl_cs_low(void)
 {
-    if (!(CAN->TSR & CAN_TSR_TME0))
-        return;
-
-    CAN->sTxMailBox[0].TDTR = len;
-
-    CAN->sTxMailBox[0].TDLR =
-        (data[0]) |
-        (data[1] << 8) |
-        (data[2] << 16) |
-        (data[3] << 24);
-
-    CAN->sTxMailBox[0].TDHR =
-        (data[4]) |
-        (data[5] << 8) |
-        (data[6] << 16) |
-        (data[7] << 24);
-
-    CAN->sTxMailBox[0].TIR = (id << 21) | CAN_TI0R_TXRQ;
+    GPIOA->BSRR = (1U << (4U + 16U));
 }
 
-/* ===================== MAIN ===================== */
+static inline void adxl_cs_high(void)
+{
+    GPIOA->BSRR = (1U << 4U);
+}
+
+static int spi1_transfer_timeout(uint8_t tx, uint8_t *rx, uint32_t timeout_ms)
+{
+    uint32_t start = g_ms_ticks;
+
+    while ((SPI1->SR & SPI_SR_TXE) == 0U)
+    {
+        if ((g_ms_ticks - start) >= timeout_ms)
+        {
+            return -1; /* TXE timeout */
+        }
+    }
+
+    *((volatile uint8_t *)&SPI1->DR) = tx;
+
+    start = g_ms_ticks;
+    while ((SPI1->SR & SPI_SR_RXNE) == 0U)
+    {
+        if ((g_ms_ticks - start) >= timeout_ms)
+        {
+            return -2; /* RXNE timeout */
+        }
+    }
+
+    *rx = *((volatile uint8_t *)&SPI1->DR);
+    return 0;
+}
+
+/* ----------------------------- ADXL345 ----------------------------- */
+
+#define ADXL345_REG_DEVID        0x00U
+#define ADXL345_REG_BW_RATE      0x2CU
+#define ADXL345_REG_POWER_CTL    0x2DU
+#define ADXL345_REG_DATA_FORMAT  0x31U
+#define ADXL345_REG_DATAX0       0x32U
+
+#define ADXL345_DEVID_VALUE      0xE5U
+
+static int adxl345_write_reg(uint8_t reg, uint8_t value)
+{
+    uint8_t dummy = 0;
+    int rc;
+
+    adxl_cs_low();
+
+    rc = spi1_transfer_timeout((uint8_t)(reg & 0x3FU), &dummy, 10U);
+    if (rc != 0)
+    {
+        adxl_cs_high();
+        return rc;
+    }
+
+    rc = spi1_transfer_timeout(value, &dummy, 10U);
+    adxl_cs_high();
+
+    return rc;
+}
+
+static int adxl345_read_reg(uint8_t reg, uint8_t *value)
+{
+    uint8_t dummy = 0;
+    int rc;
+
+    adxl_cs_low();
+
+    rc = spi1_transfer_timeout((uint8_t)(reg | 0x80U), &dummy, 10U);
+    if (rc != 0)
+    {
+        adxl_cs_high();
+        return rc;
+    }
+
+    rc = spi1_transfer_timeout(0x00U, value, 10U);
+    adxl_cs_high();
+
+    return rc;
+}
+
+static int adxl345_read_multi(uint8_t start_reg, uint8_t *buf, uint8_t len)
+{
+    uint8_t i;
+    uint8_t dummy = 0;
+    int rc;
+
+    adxl_cs_low();
+
+    rc = spi1_transfer_timeout((uint8_t)(start_reg | 0xC0U), &dummy, 10U);
+    if (rc != 0)
+    {
+        adxl_cs_high();
+        return rc;
+    }
+
+    for (i = 0; i < len; i++)
+    {
+        rc = spi1_transfer_timeout(0x00U, &buf[i], 10U);
+        if (rc != 0)
+        {
+            adxl_cs_high();
+            return rc;
+        }
+    }
+
+    adxl_cs_high();
+    return 0;
+}
+
+static int adxl345_init(void)
+{
+    int rc;
+
+    rc = adxl345_write_reg(ADXL345_REG_BW_RATE, 0x0DU);   /* 800 Hz */
+    if (rc != 0) return rc;
+
+    rc = adxl345_write_reg(ADXL345_REG_DATA_FORMAT, 0x0BU); /* FULL_RES + ±16g */
+    if (rc != 0) return rc;
+
+    rc = adxl345_write_reg(ADXL345_REG_POWER_CTL, 0x08U); /* measurement mode */
+    if (rc != 0) return rc;
+
+    return 0;
+}
+
+static int adxl345_read_xyz(int16_t *x, int16_t *y, int16_t *z)
+{
+    uint8_t buf[6];
+    int rc = adxl345_read_multi(ADXL345_REG_DATAX0, buf, 6U);
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    *x = (int16_t)((uint16_t)buf[0] | ((uint16_t)buf[1] << 8));
+    *y = (int16_t)((uint16_t)buf[2] | ((uint16_t)buf[3] << 8));
+    *z = (int16_t)((uint16_t)buf[4] | ((uint16_t)buf[5] << 8));
+    return 0;
+}
+
+static void report_spi_error(int rc)
+{
+    if (rc == -1)
+    {
+        uart2_write_str("SPI timeout: TXE\r\n");
+    }
+    else if (rc == -2)
+    {
+        uart2_write_str("SPI timeout: RXNE\r\n");
+    }
+    else
+    {
+        uart2_write_str("SPI error\r\n");
+    }
+}
+
+/* ----------------------------- Main ----------------------------- */
 
 int main(void)
 {
-    uint8_t data[8] = {0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0};
+    int rc;
 
     systick_init();
     led_init();
-    gpio_can_init();
-    can_init();
+    uart2_gpio_init();
+    uart2_init();
+    gpio_spi1_init();
+    spi1_init();
+
+    delay_ms(10);
+
+    uart2_write_str("ADXL345 SPI test\r\n");
+    uart2_write_str("Pins: PA4=CS PA5=SCL PA6=SDO PA7=SDA\r\n");
+
+    rc = adxl345_read_reg(ADXL345_REG_DEVID, (uint8_t *)&g_devid);
+    if (rc != 0)
+    {
+        report_spi_error(rc);
+        while (1)
+        {
+            led_toggle();
+            delay_ms(100);
+        }
+    }
+
+    uart2_write_str("DEVID=0x");
+    uart2_write_hex8(g_devid);
+    uart2_write_str("\r\n");
+
+    if (g_devid != ADXL345_DEVID_VALUE)
+    {
+        uart2_write_str("ERROR: unexpected DEVID\r\n");
+        while (1)
+        {
+            led_toggle();
+            delay_ms(100);
+        }
+    }
+
+    rc = adxl345_init();
+    if (rc != 0)
+    {
+        report_spi_error(rc);
+        while (1)
+        {
+            led_toggle();
+            delay_ms(100);
+        }
+    }
+
+    led_on();
+    delay_ms(300);
+    led_off();
+
+    uart2_write_str("ADXL345 init OK\r\n");
 
     while (1)
     {
-        can_send(0x123, data, 4);
+        rc = adxl345_read_xyz((int16_t *)&g_x, (int16_t *)&g_y, (int16_t *)&g_z);
+        if (rc != 0)
+        {
+            report_spi_error(rc);
+            while (1)
+            {
+                led_toggle();
+                delay_ms(100);
+            }
+        }
+
+        uart2_write_str("X=");
+        uart2_write_i32((int32_t)g_x);
+        uart2_write_str(" Y=");
+        uart2_write_i32((int32_t)g_y);
+        uart2_write_str(" Z=");
+        uart2_write_i32((int32_t)g_z);
+        uart2_write_str("\r\n");
 
         led_toggle();
-
-        delay_ms(500);
+        delay_ms(200);
     }
 }
