@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 /*
- * STM32F303RE bare-metal ADXL345 SPI + UART test with timeouts
+ * STM32F303RE bare-metal ADXL345 -> CAN test
  *
  * ADXL345 wiring (SPI mode):
  *   PA4  -> CS
@@ -12,19 +12,30 @@
  *   3.3V -> VCC
  *   GND  -> GND
  *
- * UART2:
+ * CAN:
+ *   PA11 <- CAN_RX (AF9)
+ *   PA12 -> CAN_TX (AF9)
+ *
+ * UART2 (optional startup debug only):
  *   PA2 -> TX (AF7)
  *   PA3 -> RX (AF7)
  *   115200 baud
  *
- * Debug LED:
- *   PC8 as GPIO output (external LED if wired)
+ * LED:
+ *   PC8 as GPIO output
  *
  * Behavior:
- *   - Prints boot banner
- *   - Reads ADXL345 DEVID with timeout-protected SPI
- *   - Prints explicit timeout diagnostics
- *   - If DEVID is 0xE5, initializes sensor and prints X/Y/Z
+ *   - Boots, checks ADXL345 DEVID
+ *   - Initializes ADXL345
+ *   - Samples X/Y/Z every 5 ms
+ *   - Sends one CAN frame:
+ *
+ *       ID 0x100
+ *       Byte0-1 : X int16 little-endian
+ *       Byte2-3 : Y int16 little-endian
+ *       Byte4-5 : Z int16 little-endian
+ *       Byte6   : sample counter
+ *       Byte7   : flags (bit0 = ADXL345 OK)
  */
 
 static volatile uint32_t g_ms_ticks = 0;
@@ -43,7 +54,7 @@ void SysTick_Handler(void)
 
 static void systick_init(void)
 {
-    SysTick->LOAD = 8000U - 1U; /* 1 ms @ 8 MHz */
+    SysTick->LOAD = 8000U - 1U; /* 1 ms @ 8 MHz HSI */
     SysTick->VAL  = 0U;
     SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk |
                     SysTick_CTRL_TICKINT_Msk   |
@@ -128,47 +139,58 @@ static void uart2_write_str(const char *s)
     }
 }
 
-static void uart2_write_u32(uint32_t v)
-{
-    char buf[10];
-    int i = 0;
-
-    if (v == 0U)
-    {
-        uart2_write_char('0');
-        return;
-    }
-
-    while (v > 0U)
-    {
-        buf[i++] = (char)('0' + (v % 10U));
-        v /= 10U;
-    }
-
-    while (i > 0)
-    {
-        uart2_write_char(buf[--i]);
-    }
-}
-
-static void uart2_write_i32(int32_t v)
-{
-    if (v < 0)
-    {
-        uart2_write_char('-');
-        uart2_write_u32((uint32_t)(-v));
-    }
-    else
-    {
-        uart2_write_u32((uint32_t)v);
-    }
-}
-
 static void uart2_write_hex8(uint8_t v)
 {
     const char hex[] = "0123456789ABCDEF";
     uart2_write_char(hex[(v >> 4) & 0x0F]);
     uart2_write_char(hex[v & 0x0F]);
+}
+
+
+static void uart2_write_hex32(uint32_t v)
+{
+    const char hex[] = "0123456789ABCDEF";
+    for (int shift = 28; shift >= 0; shift -= 4)
+    {
+        uart2_write_char(hex[(v >> (uint32_t)shift) & 0x0FU]);
+    }
+}
+
+static void uart2_write_reg32(const char *name, uint32_t value)
+{
+    uart2_write_str(name);
+    uart2_write_str("=0x");
+    uart2_write_hex32(value);
+    uart2_write_str("\r\n");
+}
+
+static void uart2_write_i32(int32_t value)
+{
+    char buffer[12];
+    int index = 0;
+
+    if (value == 0)
+    {
+        uart2_write_char('0');
+        return;
+    }
+
+    if (value < 0)
+    {
+        uart2_write_char('-');
+        value = -value;
+    }
+
+    while (value > 0 && index < (int)sizeof(buffer))
+    {
+        buffer[index++] = (char)('0' + (value % 10));
+        value /= 10;
+    }
+
+    while (index > 0)
+    {
+        uart2_write_char(buffer[--index]);
+    }
 }
 
 /* ----------------------------- SPI1 GPIO ----------------------------- */
@@ -217,15 +239,6 @@ static void spi1_init(void)
     SPI1->CR1 = 0U;
     SPI1->CR2 = 0U;
 
-    /*
-     * F303 SPI:
-     * - master
-     * - software NSS
-     * - mode 3 for ADXL345
-     * - 8-bit data size
-     * - FRXTH set for 8-bit RXNE behavior
-     * - slow baud rate for bring-up
-     */
     SPI1->CR1 =
         SPI_CR1_MSTR |
         SPI_CR1_SSM  |
@@ -237,7 +250,7 @@ static void spi1_init(void)
 
     SPI1->CR2 =
         SPI_CR2_FRXTH |
-        (7U << SPI_CR2_DS_Pos);   /* DS = 0b0111 => 8-bit */
+        (7U << SPI_CR2_DS_Pos);   /* 8-bit */
 
     SPI1->CR1 |= SPI_CR1_SPE;
 }
@@ -260,7 +273,7 @@ static int spi1_transfer_timeout(uint8_t tx, uint8_t *rx, uint32_t timeout_ms)
     {
         if ((g_ms_ticks - start) >= timeout_ms)
         {
-            return -1; /* TXE timeout */
+            return -1;
         }
     }
 
@@ -271,7 +284,7 @@ static int spi1_transfer_timeout(uint8_t tx, uint8_t *rx, uint32_t timeout_ms)
     {
         if ((g_ms_ticks - start) >= timeout_ms)
         {
-            return -2; /* RXNE timeout */
+            return -2;
         }
     }
 
@@ -362,13 +375,13 @@ static int adxl345_init(void)
 {
     int rc;
 
-    rc = adxl345_write_reg(ADXL345_REG_BW_RATE, 0x0DU);   /* 800 Hz */
+    rc = adxl345_write_reg(ADXL345_REG_BW_RATE, 0x0DU);
     if (rc != 0) return rc;
 
-    rc = adxl345_write_reg(ADXL345_REG_DATA_FORMAT, 0x0BU); /* FULL_RES + ±16g */
+    rc = adxl345_write_reg(ADXL345_REG_DATA_FORMAT, 0x0BU);
     if (rc != 0) return rc;
 
-    rc = adxl345_write_reg(ADXL345_REG_POWER_CTL, 0x08U); /* measurement mode */
+    rc = adxl345_write_reg(ADXL345_REG_POWER_CTL, 0x08U);
     if (rc != 0) return rc;
 
     return 0;
@@ -389,26 +402,193 @@ static int adxl345_read_xyz(int16_t *x, int16_t *y, int16_t *z)
     return 0;
 }
 
-static void report_spi_error(int rc)
+/* ----------------------------- CAN GPIO ----------------------------- */
+
+static void gpio_can_init(void)
 {
-    if (rc == -1)
+    RCC->AHBENR |= RCC_AHBENR_GPIOAEN;
+
+    /*
+     * bxCAN pins on STM32F303RE:
+     *   PA11 = CAN_RX, AF9
+     *   PA12 = CAN_TX, AF9
+     *
+     * SN65HVD230 wiring:
+     *   PA12 CAN_TX -> TXD / D / CTX
+     *   PA11 CAN_RX <- RXD / R / CRX
+     */
+
+    /* PA11/PA12 alternate function mode. */
+    GPIOA->MODER &= ~((3U << (11U * 2U)) |
+                      (3U << (12U * 2U)));
+    GPIOA->MODER |=  ((2U << (11U * 2U)) |
+                      (2U << (12U * 2U)));
+
+    /* Push-pull. */
+    GPIOA->OTYPER &= ~((1U << 11U) |
+                       (1U << 12U));
+
+    /* No pull-up / no pull-down. */
+    GPIOA->PUPDR &= ~((3U << (11U * 2U)) |
+                      (3U << (12U * 2U)));
+
+    /* High speed. */
+    GPIOA->OSPEEDR &= ~((3U << (11U * 2U)) |
+                        (3U << (12U * 2U)));
+    GPIOA->OSPEEDR |=  ((3U << (11U * 2U)) |
+                        (3U << (12U * 2U)));
+
+    /* AF9 on PA11 and PA12. AFR[1] controls PA8..PA15. */
+    GPIOA->AFR[1] &= ~((0xFU << ((11U - 8U) * 4U)) |
+                       (0xFU << ((12U - 8U) * 4U)));
+    GPIOA->AFR[1] |=  ((9U   << ((11U - 8U) * 4U)) |
+                       (9U   << ((12U - 8U) * 4U)));
+}
+
+static void gpio_can_debug_dump(const char *tag)
+{
+    uart2_write_str(tag);
+    uart2_write_str("\r\n");
+    uart2_write_reg32("  GPIOA_MODER ", GPIOA->MODER);
+    uart2_write_reg32("  GPIOA_OTYPER", GPIOA->OTYPER);
+    uart2_write_reg32("  GPIOA_OSPEEDR", GPIOA->OSPEEDR);
+    uart2_write_reg32("  GPIOA_PUPDR ", GPIOA->PUPDR);
+    uart2_write_reg32("  GPIOA_AFRH  ", GPIOA->AFR[1]);
+    uart2_write_reg32("  GPIOA_IDR   ", GPIOA->IDR);
+    uart2_write_reg32("  GPIOA_ODR   ", GPIOA->ODR);
+}
+
+/* ----------------------------- CAN Core ----------------------------- */
+
+static void can_filter_accept_all_init(void)
+{
+    CAN->FMR |= CAN_FMR_FINIT;
+
+    CAN->FS1R |= CAN_FS1R_FSC0;
+    CAN->FM1R &= ~CAN_FM1R_FBM0;
+    CAN->FFA1R &= ~CAN_FFA1R_FFA0;
+
+    CAN->sFilterRegister[0].FR1 = 0x00000000U;
+    CAN->sFilterRegister[0].FR2 = 0x00000000U;
+
+    CAN->FA1R |= CAN_FA1R_FACT0;
+    CAN->FMR &= ~CAN_FMR_FINIT;
+}
+
+static void can_init_500k_hsi8(void)
+{
+    RCC->APB1ENR |= RCC_APB1ENR_CANEN;
+
+    /* Reset bxCAN to start from a known state. */
+    RCC->APB1RSTR |= RCC_APB1RSTR_CANRST;
+    RCC->APB1RSTR &= ~RCC_APB1RSTR_CANRST;
+
+    /* Enter initialization mode. */
+    CAN->MCR = CAN_MCR_INRQ;
+    while ((CAN->MSR & CAN_MSR_INAK) == 0U)
     {
-        uart2_write_str("SPI timeout: TXE\r\n");
+        /* wait */
     }
-    else if (rc == -2)
+
+    /*
+     * Normal mode:
+     * - ABOM = automatic bus-off management
+     * - NART = 0 => automatic retransmission enabled
+     */
+    CAN->MCR |= CAN_MCR_ABOM;
+    CAN->MCR &= ~CAN_MCR_NART;
+
+    /*
+     * HSI/PCLK1 = 8 MHz.
+     * Bit time = 1 sync + 13 BS1 + 2 BS2 = 16 TQ.
+     * Prescaler = 1.
+     * Bitrate = 8 MHz / 16 = 500 kbit/s.
+     * Sample point = 87.5 %.
+     *
+     * BTR encoding:
+     *   SJW value = SJW_TQ - 1
+     *   TS1 value = BS1_TQ - 1
+     *   TS2 value = BS2_TQ - 1
+     *   BRP value = Prescaler - 1
+     */
+    CAN->BTR = (0U  << 31) |  /* LBKM = 0: loopback off */
+               (0U  << 30) |  /* SILM = 0: silent off   */
+               (0U  << 24) |  /* SJW = 1 TQ             */
+               (1U  << 20) |  /* BS2 = 2 TQ             */
+               (12U << 16) |  /* BS1 = 13 TQ            */
+               (0U  << 0);    /* Prescaler = 1          */
+
+    can_filter_accept_all_init();
+
+    /* Leave initialization mode. */
+    CAN->MCR &= ~CAN_MCR_INRQ;
+    while (CAN->MSR & CAN_MSR_INAK)
     {
-        uart2_write_str("SPI timeout: RXNE\r\n");
+        /* wait */
     }
-    else
+}
+
+static void can_debug_dump(const char *tag)
+{
+    uart2_write_str(tag);
+    uart2_write_str("\r\n");
+    uart2_write_reg32("  CAN_MCR", CAN->MCR);
+    uart2_write_reg32("  CAN_MSR", CAN->MSR);
+    uart2_write_reg32("  CAN_TSR", CAN->TSR);
+    uart2_write_reg32("  CAN_ESR", CAN->ESR);
+    uart2_write_reg32("  CAN_BTR", CAN->BTR);
+}
+
+static void can_abort_mailbox0(void)
+{
+    CAN->TSR |= CAN_TSR_ABRQ0;
+}
+
+static int can_send_std(uint16_t std_id, const uint8_t *data, uint8_t len)
+{
+    uint32_t tir;
+    uint32_t tdtr = 0U;
+    uint32_t tdlr = 0U;
+    uint32_t tdhr = 0U;
+
+    if (len > 8U)
     {
-        uart2_write_str("SPI error\r\n");
+        return -1;
     }
+
+    if ((CAN->TSR & CAN_TSR_TME0) == 0U)
+    {
+        return -2;
+    }
+
+    tir = ((uint32_t)(std_id & 0x7FFU) << 21);
+    tdtr = (uint32_t)(len & 0x0FU);
+
+    if (len > 0U) tdlr |= ((uint32_t)data[0] << 0);
+    if (len > 1U) tdlr |= ((uint32_t)data[1] << 8);
+    if (len > 2U) tdlr |= ((uint32_t)data[2] << 16);
+    if (len > 3U) tdlr |= ((uint32_t)data[3] << 24);
+
+    if (len > 4U) tdhr |= ((uint32_t)data[4] << 0);
+    if (len > 5U) tdhr |= ((uint32_t)data[5] << 8);
+    if (len > 6U) tdhr |= ((uint32_t)data[6] << 16);
+    if (len > 7U) tdhr |= ((uint32_t)data[7] << 24);
+
+    CAN->sTxMailBox[0].TDTR = tdtr;
+    CAN->sTxMailBox[0].TDLR = tdlr;
+    CAN->sTxMailBox[0].TDHR = tdhr;
+    CAN->sTxMailBox[0].TIR  = tir | CAN_TI0R_TXRQ;
+
+    return 0;
 }
 
 /* ----------------------------- Main ----------------------------- */
 
 int main(void)
 {
+    uint8_t sample_counter = 0U;
+    uint8_t flags = 0U;
+    uint8_t can_payload[8];
     int rc;
 
     systick_init();
@@ -417,16 +597,26 @@ int main(void)
     uart2_init();
     gpio_spi1_init();
     spi1_init();
+    uart2_write_str("\r\n--- STM32 ADXL345 + CAN DEBUG BOOT ---\r\n");
+    uart2_write_str("UART2 OK: 115200 baud on PA2(TX) / PA3(RX)\r\n");
+
+    uart2_write_str("Init GPIO CAN PA11=RX PA12=TX AF9...\r\n");
+    gpio_can_init();
+    gpio_can_debug_dump("GPIOA status after CAN GPIO init");
+
+    uart2_write_str("Init CAN 500 kbit/s: HSI/PCLK1=8 MHz, Prescaler=1, BS1=13TQ, BS2=2TQ\r\n");
+    can_init_500k_hsi8();
+    gpio_can_debug_dump("GPIOA status after CAN peripheral init");
+    can_debug_dump("CAN status after init");
 
     delay_ms(10);
 
-    uart2_write_str("ADXL345 SPI test\r\n");
-    uart2_write_str("Pins: PA4=CS PA5=SCL PA6=SDO PA7=SDA\r\n");
+    uart2_write_str("ADXL345 + CAN test\r\n");
 
     rc = adxl345_read_reg(ADXL345_REG_DEVID, (uint8_t *)&g_devid);
     if (rc != 0)
     {
-        report_spi_error(rc);
+        uart2_write_str("ERROR: ADXL345 DEVID read failed\r\n");
         while (1)
         {
             led_toggle();
@@ -451,7 +641,7 @@ int main(void)
     rc = adxl345_init();
     if (rc != 0)
     {
-        report_spi_error(rc);
+        uart2_write_str("ERROR: ADXL345 init failed\r\n");
         while (1)
         {
             led_toggle();
@@ -459,18 +649,21 @@ int main(void)
         }
     }
 
+    flags |= 0x01U;
+
     led_on();
     delay_ms(300);
     led_off();
 
     uart2_write_str("ADXL345 init OK\r\n");
+    uart2_write_str("Sending CAN frames: ID=0x100\r\n");
 
     while (1)
     {
         rc = adxl345_read_xyz((int16_t *)&g_x, (int16_t *)&g_y, (int16_t *)&g_z);
         if (rc != 0)
         {
-            report_spi_error(rc);
+            uart2_write_str("ERROR: XYZ read failed\r\n");
             while (1)
             {
                 led_toggle();
@@ -478,15 +671,18 @@ int main(void)
             }
         }
 
-        uart2_write_str("X=");
-        uart2_write_i32((int32_t)g_x);
-        uart2_write_str(" Y=");
-        uart2_write_i32((int32_t)g_y);
-        uart2_write_str(" Z=");
-        uart2_write_i32((int32_t)g_z);
-        uart2_write_str("\r\n");
+        can_payload[0] = (uint8_t)(g_x & 0xFF);
+        can_payload[1] = (uint8_t)((g_x >> 8) & 0xFF);
+        can_payload[2] = (uint8_t)(g_y & 0xFF);
+        can_payload[3] = (uint8_t)((g_y >> 8) & 0xFF);
+        can_payload[4] = (uint8_t)(g_z & 0xFF);
+        can_payload[5] = (uint8_t)((g_z >> 8) & 0xFF);
+        can_payload[6] = sample_counter++;
+        can_payload[7] = flags;
+
+        (void)can_send_std(0x100U, can_payload, 8U);
 
         led_toggle();
-        delay_ms(200);
+        delay_ms(2);
     }
 }

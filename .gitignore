@@ -4,5 +4,7 @@ build/
 *.hex
 *.map
 *.bak
+*.csv
+*.png
 *.code-workspace
 .vscode/
