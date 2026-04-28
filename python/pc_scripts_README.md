@@ -39,5 +39,12 @@ python3 fft_spectrum.py imu_can_log.csv --axis xy_norm --fs 500 --remove-mean
 Usage :
 ```bash
 pip install python-can numpy matplotlib
-python3 realtime_can_dashboard.py --channel can0 --vib-id 0x100 --ppm-id 0x101 --axis y --fs 25000 --remove-mean
+python3 realtime_can_dashboard.py \
+  --channel can0 \
+  --vib-id 0x100 \
+  --ppm-id 0x101 \
+  --axis y \
+  --fs 500 \
+  --seconds 4 \
+  --remove-mean
 ```

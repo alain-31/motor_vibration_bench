@@ -16,6 +16,9 @@
  *   PA11 <- CAN_RX (AF9)
  *   PA12 -> CAN_TX (AF9)
  *
+ * PWM/PPM input test:
+ *   PA0 <- PWM/PPM signal (TIM2_CH1, AF1)
+ *
  * UART2 (optional startup debug only):
  *   PA2 -> TX (AF7)
  *   PA3 -> RX (AF7)
@@ -44,6 +47,11 @@ static volatile uint8_t  g_devid = 0x00;
 static volatile int16_t  g_x = 0;
 static volatile int16_t  g_y = 0;
 static volatile int16_t  g_z = 0;
+
+static volatile uint32_t g_pwm_pulse_us = 0U;
+static volatile uint8_t  g_pwm_pulse_valid = 0U;
+static volatile uint32_t g_pwm_rise_us = 0U;
+static volatile uint8_t  g_pwm_wait_falling = 0U;
 
 /* ----------------------------- Time base ----------------------------- */
 
@@ -190,6 +198,91 @@ static void uart2_write_i32(int32_t value)
     while (index > 0)
     {
         uart2_write_char(buffer[--index]);
+    }
+}
+
+
+/* ----------------------------- PWM/PPM input on PA0 ----------------------------- */
+
+static void pwm_input_pa0_tim2_init(void)
+{
+    RCC->AHBENR |= RCC_AHBENR_GPIOAEN;
+    RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
+
+    /* PA0 -> TIM2_CH1, AF1 */
+    GPIOA->MODER &= ~(3U << (0U * 2U));
+    GPIOA->MODER |=  (2U << (0U * 2U));
+
+    GPIOA->AFR[0] &= ~(0xFU << (0U * 4U));
+    GPIOA->AFR[0] |=  (1U   << (0U * 4U));
+
+    GPIOA->PUPDR &= ~(3U << (0U * 2U));
+    GPIOA->OSPEEDR |= (3U << (0U * 2U));
+
+    /* TIM2 runs at 1 MHz: 1 tick = 1 us, assuming 8 MHz timer clock. */
+    TIM2->CR1 = 0U;
+    TIM2->PSC = 8U - 1U;
+    TIM2->ARR = 0xFFFFFFFFU;
+    TIM2->CNT = 0U;
+
+    /* Force immediate prescaler reload so TIM2 ticks at 1 MHz immediately. */
+    TIM2->EGR = TIM_EGR_UG;
+    TIM2->SR = 0U;
+
+    /* Channel 1 input, mapped on TI1. */
+    TIM2->CCMR1 &= ~(3U << 0U);
+    TIM2->CCMR1 |=  (1U << 0U);
+
+    /* Optional small digital filter on input capture. */
+    TIM2->CCMR1 &= ~(0xFU << 4U);
+    TIM2->CCMR1 |=  (3U   << 4U);
+
+    /* Start by capturing the rising edge. */
+    TIM2->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC1P | TIM_CCER_CC1NP);
+    TIM2->CCER |= TIM_CCER_CC1E;
+
+    TIM2->SR = 0U;
+    TIM2->DIER |= TIM_DIER_CC1IE;
+
+    NVIC_EnableIRQ(TIM2_IRQn);
+
+    TIM2->CR1 |= TIM_CR1_CEN;
+}
+
+void TIM2_IRQHandler(void)
+{
+    if ((TIM2->SR & TIM_SR_CC1IF) != 0U)
+    {
+        uint32_t capture = TIM2->CCR1;
+
+        TIM2->SR &= ~TIM_SR_CC1IF;
+
+        if (g_pwm_wait_falling == 0U)
+        {
+            g_pwm_rise_us = capture;
+            g_pwm_wait_falling = 1U;
+
+            /* Next capture on falling edge. */
+            TIM2->CCER &= ~TIM_CCER_CC1E;
+            TIM2->CCER |= TIM_CCER_CC1P;
+            TIM2->CCER |= TIM_CCER_CC1E;
+        }
+        else
+        {
+            g_pwm_pulse_us = capture - g_pwm_rise_us;
+            g_pwm_pulse_valid = 1U;
+            g_pwm_wait_falling = 0U;
+
+            /* Next capture on rising edge. */
+            TIM2->CCER &= ~TIM_CCER_CC1E;
+            TIM2->CCER &= ~TIM_CCER_CC1P;
+            TIM2->CCER |= TIM_CCER_CC1E;
+        }
+    }
+
+    if ((TIM2->SR & TIM_SR_CC1OF) != 0U)
+    {
+        TIM2->SR &= ~TIM_SR_CC1OF;
     }
 }
 
@@ -550,13 +643,32 @@ static int can_send_std(uint16_t std_id, const uint8_t *data, uint8_t len)
     uint32_t tdtr = 0U;
     uint32_t tdlr = 0U;
     uint32_t tdhr = 0U;
+    uint32_t mailbox = 0U;
 
     if (len > 8U)
     {
         return -1;
     }
 
-    if ((CAN->TSR & CAN_TSR_TME0) == 0U)
+    /*
+     * Use any free transmit mailbox.
+     * This is important now because we send two frames per sample:
+     *   arbitration ID 0x100 -> vibration
+     *   arbitration ID 0x101 -> PWM throttle
+     */
+    if ((CAN->TSR & CAN_TSR_TME0) != 0U)
+    {
+        mailbox = 0U;
+    }
+    else if ((CAN->TSR & CAN_TSR_TME1) != 0U)
+    {
+        mailbox = 1U;
+    }
+    else if ((CAN->TSR & CAN_TSR_TME2) != 0U)
+    {
+        mailbox = 2U;
+    }
+    else
     {
         return -2;
     }
@@ -574,31 +686,52 @@ static int can_send_std(uint16_t std_id, const uint8_t *data, uint8_t len)
     if (len > 6U) tdhr |= ((uint32_t)data[6] << 16);
     if (len > 7U) tdhr |= ((uint32_t)data[7] << 24);
 
-    CAN->sTxMailBox[0].TDTR = tdtr;
-    CAN->sTxMailBox[0].TDLR = tdlr;
-    CAN->sTxMailBox[0].TDHR = tdhr;
-    CAN->sTxMailBox[0].TIR  = tir | CAN_TI0R_TXRQ;
+    CAN->sTxMailBox[mailbox].TDTR = tdtr;
+    CAN->sTxMailBox[mailbox].TDLR = tdlr;
+    CAN->sTxMailBox[mailbox].TDHR = tdhr;
+    CAN->sTxMailBox[mailbox].TIR  = tir | CAN_TI0R_TXRQ;
 
     return 0;
 }
+
+static void can_send_pwm_frame(uint16_t pwm_us, uint8_t counter, uint8_t flags)
+{
+    uint8_t payload[8];
+
+    payload[0] = (uint8_t)(pwm_us & 0xFFU);
+    payload[1] = (uint8_t)((pwm_us >> 8) & 0xFFU);
+    payload[2] = 0U;
+    payload[3] = 0U;
+    payload[4] = 0U;
+    payload[5] = 0U;
+    payload[6] = counter;
+    payload[7] = flags;
+
+    (void)can_send_std(0x101U, payload, 8U);
+}
+
 
 /* ----------------------------- Main ----------------------------- */
 
 int main(void)
 {
     uint8_t sample_counter = 0U;
+    uint8_t pwm_counter = 0U;
     uint8_t flags = 0U;
     uint8_t can_payload[8];
     int rc;
+    uint32_t last_pwm_print_ms = 0U;
 
     systick_init();
     led_init();
     uart2_gpio_init();
     uart2_init();
+    pwm_input_pa0_tim2_init();
     gpio_spi1_init();
     spi1_init();
     uart2_write_str("\r\n--- STM32 ADXL345 + CAN DEBUG BOOT ---\r\n");
     uart2_write_str("UART2 OK: 115200 baud on PA2(TX) / PA3(RX)\r\n");
+    uart2_write_str("PWM input OK: PA0 = TIM2_CH1 input capture, 1 tick = 1 us\r\n");
 
     uart2_write_str("Init GPIO CAN PA11=RX PA12=TX AF9...\r\n");
     gpio_can_init();
@@ -656,7 +789,7 @@ int main(void)
     led_off();
 
     uart2_write_str("ADXL345 init OK\r\n");
-    uart2_write_str("Sending CAN frames: ID=0x100\r\n");
+    uart2_write_str("Sending CAN frames: arbitration ID 0x100=vibration, 0x101=PWM throttle\r\n");
 
     while (1)
     {
@@ -682,7 +815,29 @@ int main(void)
 
         (void)can_send_std(0x100U, can_payload, 8U);
 
+        if (g_pwm_pulse_valid != 0U)
+        {
+            can_send_pwm_frame((uint16_t)g_pwm_pulse_us, pwm_counter++, 0U);
+        }
+
+        if ((g_ms_ticks - last_pwm_print_ms) >= 100U)
+        {
+            last_pwm_print_ms = g_ms_ticks;
+
+            uart2_write_str("PWM_PA0_us=");
+            if (g_pwm_pulse_valid != 0U)
+            {
+                uart2_write_i32((int32_t)g_pwm_pulse_us);
+            }
+            else
+            {
+                uart2_write_str("NO_SIGNAL");
+            }
+            uart2_write_str("\r\n");
+        }
+
         led_toggle();
         delay_ms(2);
     }
 }
+

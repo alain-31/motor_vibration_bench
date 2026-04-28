@@ -359,3 +359,25 @@ This project integrates:
 - mechanical system behavior
 
 It represents a complete embedded measurement chain, similar to real-world diagnostic systems.
+
+## Useful CAN commands 
+
+Clean Restart
+
+```
+sudo ip link set can0 down
+sudo ip link set can0 type can bitrate 500000
+sudo ip link set can0 up
+```
+
+Show CAN interface status (ERROR-ACTIVE -> CAN running normally)
+
+```
+ip -details link show can0
+```
+
+Display packets
+
+```
+candump can0
+```
