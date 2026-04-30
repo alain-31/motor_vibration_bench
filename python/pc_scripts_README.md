@@ -34,7 +34,6 @@ python3 fft_spectrum.py imu_can_log.csv --axis z --fs 500 --remove-mean
 python3 fft_spectrum.py imu_can_log.csv --axis xy_norm --fs 500 --remove-mean
 ```
 
-
 ## 4. FFT real time display
 Usage :
 ```bash
